@@ -63,7 +63,7 @@ pub struct Delivery {
 /// Why a message bounced or expired.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bounce {
-    /// The category, one of the `PowerMTA` category names, such as `bad-mailbox`.
+    /// The bounce category, such as `bad-mailbox`.
     #[serde(default)]
     pub category: Option<String>,
     /// `true` for a bounce, which is final. `false` for an expiry, where Teneo gave up.

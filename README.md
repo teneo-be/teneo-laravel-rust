@@ -53,7 +53,7 @@ mail::to("jane@example.com")
 # Ok(()) }
 ```
 
-The `teneo` mailer is a preset over [`smtp-for-laravel`](https://crates.io/crates/smtp-for-laravel). The host is `tlsrelay.teneo.be`, the port is 587, and STARTTLS is required. These are fixed: `MAIL_HOST`, `MAIL_PORT` and `MAIL_ENCRYPTION` do not change them, and a password never crosses the network in clear. Your messages leave from dedicated IPs.
+The `teneo` mailer is a preset over [`smtp-for-laravel`](https://crates.io/crates/smtp-for-laravel). The host is `tlsrelay.teneo.be`, the port is 587, and STARTTLS is required. These are fixed: `MAIL_HOST`, `MAIL_PORT` and `MAIL_ENCRYPTION` do not change them, and a password never crosses the network in clear.
 
 A missing `TENEO_USERNAME` or `TENEO_PASSWORD` fails the first send with an error that names the variable. The provider adds a mailer named `teneo` and does not change the default mailer.
 
@@ -91,7 +91,7 @@ The route `POST /teneo/webhook` is registered when `TENEO_WEBHOOK_SECRET` is set
 
 ### Stop sending to an address that bounced
 
-The first listener most applications need. `bounce.suppress` is one boolean that says to stop sending to this address. Teneo sets it for the PowerMTA categories `bad-mailbox`, `bad-domain` and `inactive-mailbox`.
+The first listener most applications need. `bounce.suppress` is one boolean that says to stop sending to this address. Teneo sets it for the categories `bad-mailbox`, `bad-domain` and `inactive-mailbox`.
 
 ```rust
 use laravel::event::{Event, listener};
@@ -126,7 +126,7 @@ Teneo sends a batch of 1 to 100 events in one request. The crate dispatches one 
 
 Every event has `id`, `timestamp`, the `batch` it arrived in, and `raw`, the whole event as JSON. Fields this version does not know are kept in `extra` on the data types and in `raw`; they are never an error. A field that may be missing is an `Option`.
 
-- `Bounce`: `category` is the name of a PowerMTA category, such as `bad-mailbox`, `quota-issues` or `spam-related`. `permanent` is `true` for a bounce and `false` for an expiry, where Teneo gave up. `suppress` says to stop sending. `MessageBounced` and `MessageExpired` have `should_suppress()`.
+- `Bounce`: `category` is the name of the bounce category, such as `bad-mailbox`, `quota-issues` or `spam-related`. `permanent` is `true` for a bounce and `false` for an expiry, where Teneo gave up. `suppress` says to stop sending. `MessageBounced` and `MessageExpired` have `should_suppress()`.
 - `MessageDropped`: the message was never sent. `drop.reason` is `recipient_blocked`, `recipient_domain_blocked` or `sender_not_registered`, and `drop.detail` is the same in plain text.
 - `MessageComplained`: the report has no recipient address. Match it to your message with `message.message_id`.
 - `message.from` is the envelope sender.
