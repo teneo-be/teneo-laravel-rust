@@ -71,8 +71,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Update laravel-rust
-        run: cargo update -p laravel-rust -p laravel-rust-queue
+      - name: Update laravel-rust and smtp-for-laravel
+        run: cargo update -p laravel-rust -p laravel-rust-queue -p smtp-for-laravel
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests

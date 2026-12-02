@@ -2,8 +2,10 @@
 //!
 //! Teneo sends a batch of 1 to 100 events in one request. For each event in it the endpoint
 //! dispatches the typed event for its type, such as [`MessageDelivered`], or
-//! [`UnknownEventReceived`] for a type this version does not know. It then dispatches
-//! [`EventReceived`], which every event has, so one listener can see all of them.
+//! [`UnknownEventReceived`] for a type this version does not know, and for an event that does
+//! not decode into its typed event (a field of the wrong type, no `id`, no object at all). One
+//! such event never fails the batch. The endpoint then dispatches [`EventReceived`], which every
+//! event has, so one listener can see all of them.
 //!
 //! Every typed event holds the decoded data and the raw JSON of the event in `raw`:
 //!
@@ -23,11 +25,12 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::Refusal;
-use crate::data::{Bounce, Complaint, Data, Delivery, Drop, Message};
+use crate::data::{Bounce, Complaint, Data, Delivery, DropInfo, Message};
 
-/// The most events one batch holds.
+/// The most events Teneo puts in one batch.
 pub const MAX_EVENTS: usize = 100;
 
 const KNOWN_TYPES: [&str; 6] = [
@@ -40,18 +43,18 @@ const KNOWN_TYPES: [&str; 6] = [
 ];
 
 /// The batch an event arrived in.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+///
+/// The envelope is read leniently: a field that is missing, `null` or not a string is `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BatchInfo {
     /// The batch id, `bat_` and a ULID. A retry of a batch has the same id.
-    pub id: String,
+    pub id: Option<String>,
     /// The version of the format, such as `2026-11-01`.
-    #[serde(default)]
     pub version: Option<String>,
     /// The Teneo account the events belong to.
-    #[serde(default)]
     pub account: Option<String>,
     /// When the batch was sent, as an ISO 8601 time in UTC.
-    #[serde(default)]
     pub sent_at: Option<String>,
 }
 
@@ -160,7 +163,7 @@ event! {
         /// The message.
         message: Message,
         /// The rule that stopped it.
-        drop: Drop,
+        drop: DropInfo,
     }
 }
 
@@ -192,10 +195,10 @@ impl MessageExpired {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct EventReceived {
-    /// The id of the event.
-    pub id: String,
-    /// The Teneo event type, such as `message.delivered`.
-    pub event_type: String,
+    /// The id of the event, when it has one that is a non-empty string.
+    pub id: Option<String>,
+    /// The Teneo event type, such as `message.delivered`, when it is a string.
+    pub event_type: Option<String>,
     /// When it happened, as an ISO 8601 time in UTC.
     pub timestamp: Option<String>,
     /// The batch the event arrived in.
@@ -204,15 +207,18 @@ pub struct EventReceived {
     pub raw: Value,
 }
 
-/// An event of a type this version does not know. Update the crate to receive a typed event
-/// instead. [`EventReceived`] follows it.
+/// An event that has no typed event: a type this version does not know, or an event that does
+/// not decode into the typed event of its type, such as a field of the wrong type, an `id` that
+/// is not a non-empty string, or an element that is not an object. Read it from `raw`. Update the
+/// crate to receive a typed event for a new type. [`EventReceived`] follows it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct UnknownEventReceived {
-    /// The id of the event.
-    pub id: String,
-    /// The event type, such as `message.some_new_event`.
-    pub event_type: String,
+    /// The id of the event, when it has one that is a non-empty string. An event without one is
+    /// never checked for duplicates.
+    pub id: Option<String>,
+    /// The event type, such as `message.some_new_event`, when it is a string.
+    pub event_type: Option<String>,
     /// When it happened, as an ISO 8601 time in UTC.
     pub timestamp: Option<String>,
     /// The batch the event arrived in.
@@ -242,31 +248,32 @@ pub enum Decoded {
 }
 
 impl Decoded {
-    /// The id of the event.
+    /// The id of the event. Only an event with a non-empty string `id` has one, and only such an
+    /// event is checked for duplicates.
     #[must_use]
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> Option<&str> {
         match self {
-            Self::Delivered(event) => &event.id,
-            Self::Bounced(event) => &event.id,
-            Self::Expired(event) => &event.id,
-            Self::Complained(event) => &event.id,
-            Self::Dropped(event) => &event.id,
-            Self::Test(event) => &event.id,
-            Self::Unknown(event) => &event.id,
+            Self::Delivered(event) => Some(&event.id),
+            Self::Bounced(event) => Some(&event.id),
+            Self::Expired(event) => Some(&event.id),
+            Self::Complained(event) => Some(&event.id),
+            Self::Dropped(event) => Some(&event.id),
+            Self::Test(event) => Some(&event.id),
+            Self::Unknown(event) => event.id.as_deref(),
         }
     }
 
-    /// The Teneo event type.
+    /// The Teneo event type, when the event has one that is a string.
     #[must_use]
-    pub fn event_type(&self) -> &str {
+    pub fn event_type(&self) -> Option<&str> {
         match self {
-            Self::Delivered(_) => MessageDelivered::event_type(),
-            Self::Bounced(_) => MessageBounced::event_type(),
-            Self::Expired(_) => MessageExpired::event_type(),
-            Self::Complained(_) => MessageComplained::event_type(),
-            Self::Dropped(_) => MessageDropped::event_type(),
-            Self::Test(_) => WebhookTest::event_type(),
-            Self::Unknown(event) => &event.event_type,
+            Self::Delivered(_) => Some(MessageDelivered::event_type()),
+            Self::Bounced(_) => Some(MessageBounced::event_type()),
+            Self::Expired(_) => Some(MessageExpired::event_type()),
+            Self::Complained(_) => Some(MessageComplained::event_type()),
+            Self::Dropped(_) => Some(MessageDropped::event_type()),
+            Self::Test(_) => Some(WebhookTest::event_type()),
+            Self::Unknown(event) => event.event_type.as_deref(),
         }
     }
 
@@ -282,8 +289,8 @@ impl Decoded {
         };
 
         EventReceived {
-            id: self.id().to_owned(),
-            event_type: self.event_type().to_owned(),
+            id: self.id().map(str::to_owned),
+            event_type: self.event_type().map(str::to_owned),
             timestamp: timestamp.clone(),
             batch: batch.clone(),
             raw: raw.clone(),
@@ -315,73 +322,157 @@ impl Decoded {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Batch {
-    /// The batch id, `bat_` and a ULID.
+    /// The envelope of the batch.
     pub info: BatchInfo,
     /// The events, in the order they arrived.
     pub events: Vec<Decoded>,
 }
 
+/// The envelope as it is on the wire. Every field is kept as raw JSON, so one that is not a
+/// string, or that holds a lone surrogate escape, never fails the body.
 #[derive(Deserialize)]
 struct WireBatch {
-    #[serde(flatten)]
-    info: BatchInfo,
-    events: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-struct WireEvent {
-    id: String,
-    #[serde(rename = "type")]
-    kind: String,
+    events: Vec<Box<RawValue>>,
     #[serde(default)]
-    timestamp: Option<String>,
+    id: Option<Box<RawValue>>,
     #[serde(default)]
-    data: Value,
+    version: Option<Box<RawValue>>,
+    #[serde(default)]
+    account: Option<Box<RawValue>>,
+    #[serde(default)]
+    sent_at: Option<Box<RawValue>>,
 }
 
 impl Batch {
     /// Decodes the body of a delivery.
     ///
+    /// The envelope is read leniently, and each element of `events` on its own: one that does
+    /// not decode into its typed event becomes [`Decoded::Unknown`] with its raw JSON, and never
+    /// fails the batch. A batch with no event, or with more than [`MAX_EVENTS`], is decoded as it
+    /// is.
+    ///
     /// # Errors
     ///
-    /// Returns [`Refusal::BadBody`] when the body is not a batch of 1 to 100 events that have an
-    /// id and a type. An unknown type or an unknown field is not an error.
+    /// Returns [`Refusal::BadBody`] when the body is not a JSON object with an `events` array.
     pub fn parse(body: &[u8]) -> Result<Self, Refusal> {
         let wire: WireBatch = serde_json::from_slice(body).map_err(|_| Refusal::BadBody)?;
-        if wire.events.is_empty() || wire.events.len() > MAX_EVENTS {
-            return Err(Refusal::BadBody);
-        }
-
+        let info = BatchInfo {
+            id: text(wire.id),
+            version: text(wire.version),
+            account: text(wire.account),
+            sent_at: text(wire.sent_at),
+        };
         let events = wire
             .events
-            .into_iter()
-            .map(|raw| decode(&wire.info, raw))
-            .collect::<Result<Vec<_>, _>>()?;
+            .iter()
+            .map(|element| decode(&info, value(element.get())))
+            .collect();
 
-        Ok(Self {
-            info: wire.info,
-            events,
-        })
+        Ok(Self { info, events })
     }
 }
 
-fn decode(batch: &BatchInfo, raw: Value) -> Result<Decoded, Refusal> {
-    let WireEvent {
-        id,
-        kind,
-        timestamp,
-        data,
-    } = serde_json::from_value(raw.clone()).map_err(|_| Refusal::BadBody)?;
-    // The data of a type this version does not know is not read: it stays in `raw`.
-    let known = KNOWN_TYPES.contains(&kind.as_str());
-    let data: Data = match data {
-        Value::Null => Data::default(),
-        data if known => serde_json::from_value(data).map_err(|_| Refusal::BadBody)?,
-        _ => Data::default(),
-    };
-    let batch = batch.clone();
+/// The text of an envelope field, or `None` when it is missing or not a string.
+fn text(field: Option<Box<RawValue>>) -> Option<String> {
+    serde_json::from_str(field?.get()).ok()
+}
 
-    Ok(match kind.as_str() {
+/// The JSON text of one element as a value. A lone surrogate escape, which JSON text allows and
+/// a string cannot hold, becomes U+FFFD, so the rest of the event is kept.
+fn value(json: &str) -> Value {
+    serde_json::from_str(json)
+        .or_else(|_| serde_json::from_str(&replace_lone_surrogates(json)))
+        .unwrap_or(Value::Null)
+}
+
+/// The value of the `\uXXXX` escape at `at`, if there is one.
+fn escape(bytes: &[u8], at: usize) -> Option<u16> {
+    let digits = bytes.get(at..at + 6)?;
+    if &digits[..2] != b"\\u" {
+        return None;
+    }
+    u16::from_str_radix(std::str::from_utf8(&digits[2..]).ok()?, 16).ok()
+}
+
+fn replace_lone_surrogates(json: &str) -> String {
+    let bytes = json.as_bytes();
+    let mut out = String::with_capacity(json.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            let width = json[at..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&json[at..at + width]);
+            at += width;
+            continue;
+        }
+        match escape(bytes, at) {
+            Some(0xD800..=0xDBFF) if matches!(escape(bytes, at + 6), Some(0xDC00..=0xDFFF)) => {
+                out.push_str(&json[at..at + 12]);
+                at += 12;
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.push('\u{FFFD}');
+                at += 6;
+            }
+            Some(_) => {
+                out.push_str(&json[at..at + 6]);
+                at += 6;
+            }
+            None => {
+                // Any other escape is a backslash and one more byte, which may be a backslash.
+                let end = (at + 2).min(bytes.len());
+                out.push_str(&json[at..end]);
+                at = end;
+            }
+        }
+    }
+
+    out
+}
+
+/// One element of `events`: the typed event when it decodes, else an unknown event.
+fn decode(batch: &BatchInfo, raw: Value) -> Decoded {
+    let id = raw
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let kind = raw.get("type").and_then(Value::as_str).map(str::to_owned);
+
+    if let (Some(id), Some(kind)) = (&id, &kind)
+        && KNOWN_TYPES.contains(&kind.as_str())
+        && let Some(decoded) = typed(batch, id, kind, &raw)
+    {
+        return decoded;
+    }
+
+    Decoded::Unknown(UnknownEventReceived {
+        id,
+        event_type: kind,
+        timestamp: raw
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        batch: batch.clone(),
+        raw,
+    })
+}
+
+/// The typed event, or `None` when anything in it has a type this version does not read.
+fn typed(batch: &BatchInfo, id: &str, kind: &str, raw: &Value) -> Option<Decoded> {
+    let timestamp = match raw.get("timestamp") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(timestamp)) => Some(timestamp.clone()),
+        Some(_) => return None,
+    };
+    let data: Data = match raw.get("data") {
+        None | Some(Value::Null) => Data::default(),
+        Some(data @ Value::Object(_)) => serde_json::from_value(data.clone()).ok()?,
+        Some(_) => return None,
+    };
+    let (id, batch, raw) = (id.to_owned(), batch.clone(), raw.clone());
+
+    Some(match kind {
         "message.delivered" => Decoded::Delivered(MessageDelivered {
             id,
             timestamp,
@@ -431,12 +522,6 @@ fn decode(batch: &BatchInfo, raw: Value) -> Result<Decoded, Refusal> {
             endpoint_id: data.endpoint_id,
             raw,
         }),
-        _ => Decoded::Unknown(UnknownEventReceived {
-            id,
-            event_type: kind,
-            timestamp,
-            batch,
-            raw,
-        }),
+        _ => return None,
     })
 }

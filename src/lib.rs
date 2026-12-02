@@ -52,10 +52,10 @@ pub mod testing;
 pub mod webhooks;
 
 pub use config::{
-    DEFAULT_TOLERANCE, DEFAULT_WEBHOOK_PATH, DRIVER, HOST, PORT, TeneoConfig, TeneoMailer,
-    WebhookConfig,
+    DEFAULT_DEDUPE_TTL, DEFAULT_TOLERANCE, DEFAULT_WEBHOOK_PATH, DRIVER, HOST, PORT, TeneoConfig,
+    TeneoMailer, WebhookConfig,
 };
-pub use data::{Bounce, Complaint, Delivery, Drop, Extra, Message};
+pub use data::{Bounce, Complaint, Delivery, DropInfo, Extra, Message};
 pub use error::ConfigError;
 pub use provider::{TeneoServiceProvider, register};
 pub use signature::Refusal;

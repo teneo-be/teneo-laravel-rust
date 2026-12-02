@@ -53,7 +53,9 @@ mail::to("jane@example.com")
 # Ok(()) }
 ```
 
-The `teneo` mailer is a preset over [`smtp-for-laravel`](https://crates.io/crates/smtp-for-laravel). The host is `tlsrelay.teneo.be`, the port is 587, and STARTTLS is required. These are fixed: `MAIL_HOST`, `MAIL_PORT` and `MAIL_ENCRYPTION` do not change them, and a password never crosses the network in clear.
+The `teneo` mailer is a preset over [`smtp-for-laravel`](https://crates.io/crates/smtp-for-laravel). The host is `tlsrelay.teneo.be`, the port is 587, and STARTTLS is required. These are fixed: no `MAIL_*` variable changes them or the credentials (`MAIL_HOST`, `MAIL_PORT`, `MAIL_ENCRYPTION`, `MAIL_USERNAME` and `MAIL_PASSWORD` have no effect), and a password never crosses the network in clear. Two settings that do not choose the server are inherited, the way `smtp-for-laravel` reads them: `MAIL_TIMEOUT` (seconds for a whole send) and the name given in `EHLO`, which is `MAIL_EHLO_DOMAIN`, else the host of `APP_URL`.
+
+An error from the SMTP transport may advise you to change `MAIL_ENCRYPTION` or `MAIL_HOST`. Those hints are written for the general `smtp` mailer and do not apply to the `teneo` mailer, where both are fixed.
 
 A missing `TENEO_USERNAME` or `TENEO_PASSWORD` fails the first send with an error that names the variable. The provider adds a mailer named `teneo` and does not change the default mailer.
 
@@ -88,6 +90,7 @@ The route `POST /teneo/webhook` is registered when `TENEO_WEBHOOK_SECRET` is set
 | path | `TENEO_WEBHOOK_PATH` | `/teneo/webhook` |
 | timestamp tolerance | `TENEO_WEBHOOK_TOLERANCE`, in seconds | 300 |
 | duplicate protection | `TENEO_WEBHOOK_DEDUPE` | `true` |
+| how long an event id is remembered | `TENEO_WEBHOOK_DEDUPE_TTL`, in seconds | 518400 (6 days) |
 
 ### Stop sending to an address that bounced
 
@@ -124,7 +127,9 @@ pub async fn stop_sending(event: Event<MessageBounced>) -> laravel::Result<()> {
 
 Teneo sends a batch of 1 to 100 events in one request. The crate dispatches one Laravel event per Teneo event, in order. The typed event comes first, then `EventReceived`.
 
-Every event has `id`, `timestamp`, the `batch` it arrived in, and `raw`, the whole event as JSON. Fields this version does not know are kept in `extra` on the data types and in `raw`; they are never an error. A field that may be missing is an `Option`.
+Every event has `id`, `timestamp`, the `batch` it arrived in, and `raw`, the whole event as JSON. Fields this version does not know are kept in `extra` on the data types and in `raw`; they are never an error. A field that may be missing is an `Option`. The data types (`Message`, `Delivery`, `Bounce`, `Complaint`, `DropInfo`) can grow in a later version, so match them with `..` and build them with `Default`.
+
+One event that cannot be read never fails the batch. After the signature is verified, the envelope is read leniently (the batch `id`, `version`, `account` and `sent_at` are optional strings, and anything else is `None`), and each element of `events` is decoded on its own. When an element does not decode into the typed event of its type, because a field has the wrong type or the element has no usable `id` or is no object at all, you get `UnknownEventReceived` and `EventReceived` with the raw JSON and the type, if it has a string type, and the answer is still `200`. A number given as text for `smtp_code`, and `null` for an optional field, are accepted. Nothing else is guessed. A string with a lone surrogate escape is kept with U+FFFD in its place.
 
 - `Bounce`: `category` is the name of the bounce category, such as `bad-mailbox`, `quota-issues` or `spam-related`. `permanent` is `true` for a bounce and `false` for an expiry, where Teneo gave up. `suppress` says to stop sending. `MessageBounced` and `MessageExpired` have `should_suppress()`.
 - `MessageDropped`: the message was never sent. `drop.reason` is `recipient_blocked`, `recipient_domain_blocked` or `sender_not_registered`, and `drop.detail` is the same in plain text.
@@ -137,13 +142,20 @@ Every event has `id`, `timestamp`, the `batch` it arrived in, and `raw`, the who
 | --- | --- |
 | every listener succeeded | `200` |
 | the signature is not good | `401`, with a `reason` such as `signature_mismatch` |
-| the signature is good, but the body is no batch of Teneo events | `400` |
-| a listener failed | `500`, and Teneo sends the whole batch again |
-| `TENEO_WEBHOOK_SECRET` is not set or is not a secret | `500` |
+| the signature is good, but the body is not a JSON object with an `events` array | `400` |
+| a listener failed, with any error | `500` with a generic body, and Teneo sends the whole batch again |
+| `TENEO_WEBHOOK_SECRET` is not set, or is not a secret of at least 24 bytes | `500` |
 
-Teneo retries a batch with the same event ids. This crate remembers the ids of the events it has handled in the application's cache, for 6 days, and skips them when the batch comes again. An id is stored only after its listeners succeeded, and the first failing listener stops the batch. So if the fifth event of a batch fails, the retry runs the fifth event and the ones after it, and not the first four again.
+A listener error always answers exactly `500`, whatever status the error carries. The sender never reads the error of your application, and a `200` or a `410` from a listener can never lose an event or switch your endpoint off. The error is reported through the error reporting of the application.
 
-This uses the cache store your application is configured with (`CACHE_STORE`). The default `memory` store lives in one process, so use `database` or `redis` when you run more than one process or server. If the cache cannot be read or written, the event is dispatched anyway: the worst case is a duplicate, never a lost event. Two requests for the same batch at the same moment can still both dispatch an event. Write listeners that can run twice without harm, and turn the protection off with `TENEO_WEBHOOK_DEDUPE=false` if you keep your own record.
+Teneo retries a batch with the same event ids. Event ids are unique for ever by contract, so this crate remembers the ids of the events it has handled in the cache of the application and skips them when the batch comes again. An event is marked handled only when all its listeners succeeded. The first failing listener stops the batch. So if the fifth event of a batch fails, the retry runs the fifth event and the ones after it, and not the first four again. The typed listener of an event can run again when a later listener of the same event, for example an `EventReceived` listener, fails.
+
+- An event without an `id` that is a non-empty string cannot be recognised. It is dispatched as `UnknownEventReceived`, every time, with no duplicate protection.
+- When two events in one batch have the same id, the second is skipped as a duplicate.
+
+The protection costs one cache entry per event, kept for `TENEO_WEBHOOK_DEDUPE_TTL` seconds (6 days by default). It uses the cache store your application is configured with (`CACHE_STORE`). The default `memory` store lives in one process and is emptied by a restart, so use `database` or `redis` in production, and always when you run more than one process or server. If you send large volumes, size the cache for it, shorten the lifetime, or turn the protection off.
+
+If the cache cannot be read or written, the event is dispatched anyway: the worst case is a duplicate, never a lost event. Two requests for the same batch at the same moment can still both dispatch an event. Write listeners that can run twice without harm, and turn the protection off with `TENEO_WEBHOOK_DEDUPE=false` if you keep your own record.
 
 ### Your own route and your own checks
 
@@ -157,11 +169,11 @@ fn routes(route: &mut Router) {
 }
 ```
 
-`teneo_laravel::webhooks::verify(&headers, &body)` checks a request with the configured secret and tolerance. `teneo_laravel::signature::verify` takes the secret and the tolerance as arguments. Both return a typed `Refusal` with a `reason()` code: `missing_header`, `malformed_timestamp`, `malformed_signature`, `timestamp_out_of_tolerance`, `signature_mismatch`, `bad_secret` or `bad_body`.
+`teneo_laravel::webhooks::verify(&headers, &body)` checks a request with the configured secret and tolerance. `teneo_laravel::signature::verify(id, timestamp, signature, body, secret, tolerance)` takes the three header values as text, with the secret and the tolerance as arguments. Both return a typed `Refusal` with a `reason()` code: `missing_header`, `malformed_timestamp`, `malformed_signature`, `timestamp_out_of_tolerance`, `signature_mismatch`, `bad_secret` or `bad_body`.
 
 ### How verification works
 
-The scheme is [Standard Webhooks](https://www.standardwebhooks.com). Each request has the headers `webhook-id`, `webhook-timestamp` (unix seconds) and `webhook-signature`. The signature is `v1,` and the base64 HMAC-SHA256 of `<id>.<timestamp>.<raw body>`. The key is the base64-decoded part of the secret after `whsec_`. The header can hold several signatures separated by a space, which Teneo does while a secret is being replaced, and one match is enough. The comparison is constant-time, and a timestamp further from the clock than the tolerance, in either direction, is refused.
+The scheme is [Standard Webhooks](https://www.standardwebhooks.com). Each request has the headers `webhook-id`, `webhook-timestamp` (unix seconds) and `webhook-signature`. The signature is `v1,` and the base64 HMAC-SHA256 of `<id>.<timestamp>.<raw body>`. The key is the base64-decoded part of the secret after `whsec_`, and it must be at least 24 bytes, the minimum of the standard. The header can hold several signatures separated by a space, which Teneo does while a secret is being replaced, and one match is enough. The comparison is constant-time, and a timestamp further from the clock than the tolerance, in either direction, is refused.
 
 ## Testing your application
 
@@ -173,7 +185,13 @@ use teneo_laravel::testing::sign;
 
 # async fn example(app: Application) {
 let body = r#"{"id":"bat_1","version":"2026-11-01","account":"ACME","sent_at":"2026-12-02T08:00:00Z","events":[{"id":"evt_1","type":"webhook.test","timestamp":"2026-12-02T08:00:00Z","data":{"endpoint_id":"we_1"}}]}"#;
-let now = 1_796_198_400;
+let now = i64::try_from(
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs(),
+)
+.unwrap();
 
 app.post("/teneo/webhook")
     .header("webhook-id", "bat_1")
@@ -185,7 +203,7 @@ app.post("/teneo/webhook")
 # }
 ```
 
-Use the current time as the timestamp, because the endpoint refuses a timestamp outside the tolerance. Set `TENEO_WEBHOOK_SECRET` to the same secret in the test environment, and use `event::fake()` to assert on the events.
+The timestamp of the headers is the current time, because the endpoint refuses a timestamp outside the tolerance (the time inside the body does not matter). Set `TENEO_WEBHOOK_SECRET` to the same secret in the test environment, and use `event::fake()` to assert on the events.
 
 ## What it does not do
 

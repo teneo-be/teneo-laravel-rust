@@ -1,7 +1,11 @@
 //! The typed data of a Teneo event.
 //!
 //! Every field a receiver may not get is an `Option` or has a default, and a field this version
-//! does not know is kept in `extra`, never refused.
+//! does not know is kept in `extra`, never refused. A field with a value of the wrong type is
+//! never guessed: the event is then dispatched as an
+//! [`UnknownEventReceived`](crate::events::UnknownEventReceived) with its raw JSON. Only two
+//! things are accepted beyond the plain type: `null` for an optional field (and for a flag, which
+//! counts as `false`), and a whole number in text for `smtp_code`.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +17,7 @@ pub type Extra = Map<String, Value>;
 
 /// The message an event is about.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Message {
     /// The `Message-ID` header, with its angle brackets. Complaints have it too.
     #[serde(default)]
@@ -42,6 +47,7 @@ pub struct Message {
 
 /// What the receiving server answered.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Delivery {
     /// The dedicated IP address that made the connection.
     #[serde(default)]
@@ -50,7 +56,7 @@ pub struct Delivery {
     #[serde(default)]
     pub smtp_response: Option<String>,
     /// The SMTP reply code, such as 250.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "code")]
     pub smtp_code: Option<u16>,
     /// The enhanced status code, such as `2.0.0`.
     #[serde(default)]
@@ -62,16 +68,17 @@ pub struct Delivery {
 
 /// Why a message bounced or expired.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Bounce {
     /// The bounce category, such as `bad-mailbox`.
     #[serde(default)]
     pub category: Option<String>,
     /// `true` for a bounce, which is final. `false` for an expiry, where Teneo gave up.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flag")]
     pub permanent: bool,
     /// `true` when sending to this address should stop: `bad-mailbox`, `bad-domain` and
     /// `inactive-mailbox`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flag")]
     pub suppress: bool,
     /// Fields this version does not know.
     #[serde(flatten)]
@@ -80,6 +87,7 @@ pub struct Bounce {
 
 /// A complaint reported through a feedback loop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Complaint {
     /// Where the report came from, such as `jmrp`.
     #[serde(default)]
@@ -100,7 +108,8 @@ pub struct Complaint {
 
 /// Why Teneo did not send a message: a Flow Protector rule stopped it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Drop {
+#[non_exhaustive]
+pub struct DropInfo {
     /// `recipient_blocked`, `recipient_domain_blocked` or `sender_not_registered`.
     #[serde(default)]
     pub reason: Option<String>,
@@ -124,9 +133,40 @@ pub(crate) struct Data {
     #[serde(default, deserialize_with = "or_default")]
     pub complaint: Complaint,
     #[serde(default, deserialize_with = "or_default")]
-    pub drop: Drop,
+    pub drop: DropInfo,
     #[serde(default)]
     pub endpoint_id: Option<String>,
+}
+
+/// An SMTP code: a whole number from 0 to 65535, as a number or as text, or `null` for none.
+fn code<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("not an SMTP code")),
+        Value::String(text) => text
+            .trim()
+            .parse::<u16>()
+            .map(Some)
+            .map_err(|_| D::Error::custom("not an SMTP code")),
+        _ => Err(D::Error::custom("not an SMTP code")),
+    }
+}
+
+/// A flag: `true` or `false`, and `null` counts as `false`. Nothing else is a flag.
+fn flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// A value that may be `null`, which counts as the default.

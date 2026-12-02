@@ -17,28 +17,30 @@
 use laravel::axum::Json;
 use laravel::axum::body::Bytes;
 use laravel::axum::http::{HeaderMap, StatusCode};
-use laravel::time::ToSpan;
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
-use crate::events::{Batch, Decoded};
+use crate::events::Batch;
 use crate::{ConfigError, Refusal, TeneoConfig, signature};
-
-/// How long a handled event id is remembered: longer than Teneo keeps an event for retries.
-const REMEMBER_FOR_DAYS: i64 = 6;
 
 /// Verifies a delivery and dispatches its [events](crate::events).
 ///
 /// Answers `200` with `{"status": "ok"}` once the listeners have run, and `401` with the reason,
-/// such as `signature_mismatch`, when the delivery is not genuine. A body that is signed but is
-/// not a batch of Teneo events answers `400`. A listener's error answers `500`, so Teneo sends
-/// the batch again. So does a missing `TENEO_WEBHOOK_SECRET`.
+/// such as `signature_mismatch`, when the delivery is not genuine. A signed body that is not a
+/// JSON object with an `events` array answers `400`.
+///
+/// Whatever a listener fails with, the answer is `500` with a generic body, never the status the
+/// error carries, so Teneo sends the batch again and the sender never reads an application's
+/// error. The failure is reported through [`laravel::report`]. A missing or unusable
+/// `TENEO_WEBHOOK_SECRET` answers `500` too.
 ///
 /// With `TENEO_WEBHOOK_DEDUPE` on, the default, an event whose listeners already succeeded is
 /// not dispatched again when the batch is retried.
 ///
 /// # Errors
 ///
-/// Fails when `TENEO_WEBHOOK_SECRET` is not set or cannot be used, or a listener fails.
+/// Fails when `TENEO_WEBHOOK_SECRET` is not set or cannot be used.
 pub async fn handle(headers: HeaderMap, body: Bytes) -> laravel::Result<(StatusCode, Json<Value>)> {
     match verify(&headers, &body) {
         Ok(()) => {}
@@ -54,14 +56,25 @@ pub async fn handle(headers: HeaderMap, body: Bytes) -> laravel::Result<(StatusC
         Err(refusal) => return Ok(refused(refusal)),
     };
 
-    dispatch(batch).await?;
+    if let Err(error) = dispatch(batch).await {
+        laravel::report(laravel::Error::msg(format!(
+            "a listener of a Teneo webhook event failed: {error:#}"
+        )));
+
+        return Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Listener failed", "reason": "listener_failed" })),
+        ));
+    }
 
     Ok((StatusCode::OK, Json(json!({ "status": "ok" }))))
 }
 
 /// Verifies a delivery with the configured secret and tolerance.
 ///
-/// Use it in a handler of your own. Pass the raw body exactly as it arrived.
+/// Use it in a handler of your own. Pass the raw body exactly as it arrived. It reads the
+/// `webhook-id`, `webhook-timestamp` and `webhook-signature` headers and calls
+/// [`signature::verify`].
 ///
 /// # Errors
 ///
@@ -73,21 +86,32 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<(), Rejected> {
         .secret
         .as_deref()
         .ok_or(ConfigError::MissingWebhookSecret)?;
+    let value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    };
 
     Ok(signature::verify(
+        value(signature::ID_HEADER),
+        value(signature::TIMESTAMP_HEADER),
+        value(signature::SIGNATURE_HEADER),
+        body,
         secret,
         webhooks.tolerance,
-        headers,
-        body,
     )?)
 }
 
 /// Dispatches the events of a batch, in order.
 ///
 /// Each event dispatches its typed event, then [`EventReceived`](crate::events::EventReceived).
-/// With `TENEO_WEBHOOK_DEDUPE` on, an event is skipped when its id is in the cache, and its id is
-/// stored only after its listeners succeeded. The first failing listener stops the batch, so the
-/// events after it are dispatched on the retry.
+/// An event is marked handled only when all its listeners succeeded.
+///
+/// With `TENEO_WEBHOOK_DEDUPE` on, an event with an id is skipped when its id is in the cache or
+/// appeared earlier in this batch, and its id is stored only after its listeners succeeded, for
+/// `TENEO_WEBHOOK_DEDUPE_TTL` seconds. An event without an id is always dispatched. The first
+/// failing listener stops the batch, so the events after it are dispatched on the retry.
 ///
 /// A cache that cannot be read or written never fails the delivery: the event is dispatched, so
 /// the worst case is a duplicate, never a lost event.
@@ -96,10 +120,21 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<(), Rejected> {
 ///
 /// Returns the first listener's error.
 pub async fn dispatch(batch: Batch) -> laravel::Result<()> {
-    let dedupe = laravel::config().section::<TeneoConfig>().webhooks.dedupe;
+    let config = laravel::config();
+    let webhooks = &config.section::<TeneoConfig>().webhooks;
+    let (dedupe, ttl) = (webhooks.dedupe, webhooks.dedupe_ttl);
+    let mut seen = HashSet::new();
 
     for event in batch.events {
-        let key = dedupe.then(|| cache_key(&event));
+        let key = match event.id() {
+            Some(id) if dedupe => {
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                Some(cache_key(id))
+            }
+            _ => None,
+        };
         if let Some(key) = &key
             && laravel::cache::has(key).await.unwrap_or(false)
         {
@@ -109,15 +144,15 @@ pub async fn dispatch(batch: Batch) -> laravel::Result<()> {
         event.dispatch().await?;
 
         if let Some(key) = &key {
-            let _ = laravel::cache::put(key, true, REMEMBER_FOR_DAYS.days()).await;
+            let _ = laravel::cache::put(key, true, ttl).await;
         }
     }
 
     Ok(())
 }
 
-fn cache_key(event: &Decoded) -> String {
-    format!("teneo:webhook:handled:{}", event.id())
+fn cache_key(id: &str) -> String {
+    format!("teneo:webhook:handled:{id}")
 }
 
 fn refused(refusal: Refusal) -> (StatusCode, Json<Value>) {

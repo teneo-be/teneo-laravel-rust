@@ -45,6 +45,88 @@ fn the_mail_variables_do_not_change_the_preset() {
 }
 
 #[test]
+fn no_mail_variable_changes_the_server_or_the_credentials() {
+    let smtp = from(&[
+        ("TENEO_USERNAME", "acme"),
+        ("TENEO_PASSWORD", "secret"),
+        ("MAIL_HOST", "smtp.example.com"),
+        ("MAIL_PORT", "25"),
+        ("MAIL_ENCRYPTION", "none"),
+        ("MAIL_SCHEME", "smtp"),
+        ("MAIL_USERNAME", "someone-else"),
+        ("MAIL_PASSWORD", "other-secret"),
+    ])
+    .smtp()
+    .unwrap();
+
+    assert_eq!(smtp.host, "tlsrelay.teneo.be");
+    assert_eq!(smtp.port, 587);
+    assert_eq!(smtp.encryption, Encryption::StartTls);
+    assert_eq!(smtp.security(), Security::StartTlsRequired);
+    assert_eq!(smtp.username.as_deref(), Some("acme"));
+    assert_eq!(smtp.password.as_deref(), Some("secret"));
+}
+
+#[test]
+fn invalid_server_variables_are_not_read_at_all() {
+    // `smtp-for-laravel` would fail a send on these. The Teneo mailer never reads them.
+    let smtp = from(&[
+        ("TENEO_USERNAME", "acme"),
+        ("TENEO_PASSWORD", "secret"),
+        ("MAIL_PORT", "not a port"),
+        ("MAIL_ENCRYPTION", "nonsense"),
+        ("MAIL_SCHEME", "nonsense"),
+    ])
+    .smtp()
+    .unwrap();
+
+    assert_eq!(smtp.port, 587);
+    assert_eq!(smtp.encryption, Encryption::StartTls);
+}
+
+#[test]
+fn the_timeout_and_the_ehlo_name_are_inherited() {
+    let credentials = [("TENEO_USERNAME", "acme"), ("TENEO_PASSWORD", "secret")];
+    let with = |extra: &[(&str, &str)]| {
+        let vars: Vec<_> = credentials.iter().chain(extra).copied().collect();
+        from(&vars).smtp().unwrap()
+    };
+
+    let defaults = with(&[]);
+    assert_eq!(defaults.timeout, std::time::Duration::from_secs(120));
+    assert_eq!(defaults.ehlo_domain, None);
+
+    let timeout = with(&[("MAIL_TIMEOUT", "30")]);
+    assert_eq!(timeout.timeout, std::time::Duration::from_secs(30));
+
+    let ehlo = with(&[("MAIL_EHLO_DOMAIN", "app.example.com")]);
+    assert_eq!(ehlo.ehlo_domain.as_deref(), Some("app.example.com"));
+
+    let url = with(&[("APP_URL", "https://app.example.com/path")]);
+    assert_eq!(url.ehlo_domain.as_deref(), Some("app.example.com"));
+
+    let both = with(&[
+        ("APP_URL", "https://app.example.com"),
+        ("MAIL_EHLO_DOMAIN", "mail.example.com"),
+    ]);
+    assert_eq!(both.ehlo_domain.as_deref(), Some("mail.example.com"));
+}
+
+#[tokio::test]
+async fn an_unusable_timeout_fails_the_transport_and_names_the_variable() {
+    let smtp = from(&[
+        ("TENEO_USERNAME", "acme"),
+        ("TENEO_PASSWORD", "secret"),
+        ("MAIL_TIMEOUT", "soon"),
+    ])
+    .smtp()
+    .unwrap();
+
+    let error = smtp_for_laravel::SmtpTransport::new(smtp).err().unwrap();
+    assert!(error.to_string().contains("MAIL_TIMEOUT"), "{error}");
+}
+
+#[test]
 fn a_missing_username_names_the_variable() {
     let error = from(&[("TENEO_PASSWORD", "secret")]).smtp().unwrap_err();
 

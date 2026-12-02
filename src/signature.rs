@@ -6,7 +6,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
-use laravel::axum::http::HeaderMap;
 use sha2::Sha256;
 
 /// The header with the id of the delivery.
@@ -17,6 +16,9 @@ pub const TIMESTAMP_HEADER: &str = "webhook-timestamp";
 pub const SIGNATURE_HEADER: &str = "webhook-signature";
 
 const SECRET_PREFIX: &str = "whsec_";
+
+/// The fewest bytes a signing secret may decode to, the minimum of Standard Webhooks.
+const MIN_KEY_BYTES: usize = 24;
 
 /// Why a delivery was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +34,10 @@ pub enum Refusal {
     TimestampOutOfTolerance,
     /// No signature in the header matches the body.
     SignatureMismatch,
-    /// The configured secret cannot be used as a key.
+    /// The configured secret cannot be used as a key: it is not `whsec_` and base64 text, or it
+    /// decodes to fewer than 24 bytes.
     BadSecret,
-    /// The signature is good, but the body is not a batch of Teneo events.
+    /// The signature is good, but the body is not a JSON object with an `events` array.
     BadBody,
 }
 
@@ -63,7 +66,7 @@ impl fmt::Display for Refusal {
             Self::TimestampOutOfTolerance => f.write_str("the timestamp is outside the tolerance"),
             Self::SignatureMismatch => f.write_str("no signature matches the body"),
             Self::BadSecret => f.write_str("the signing secret cannot be used"),
-            Self::BadBody => f.write_str("the body is not a batch of Teneo events"),
+            Self::BadBody => f.write_str("the body is not a JSON object with an `events` array"),
         }
     }
 }
@@ -72,23 +75,27 @@ impl std::error::Error for Refusal {}
 
 /// Verifies a delivery against the current time.
 ///
-/// `secret` is the endpoint's secret as the console shows it (`whsec_` and base64 text).
-/// `tolerance` is how far the timestamp may be from now, in either direction. Pass the raw body
-/// exactly as it arrived.
+/// `id`, `timestamp` and `signature` are the values of the `webhook-id`, `webhook-timestamp` and
+/// `webhook-signature` headers, `""` for a header that is missing. `secret` is the endpoint's
+/// secret as the console shows it (`whsec_` and base64 text), and it must decode to at least 24
+/// bytes. `tolerance` is how far the timestamp may be from now, in either direction. Pass the
+/// raw body exactly as it arrived.
 ///
 /// # Errors
 ///
 /// Returns the [`Refusal`] that says why the delivery is not genuine.
 pub fn verify(
+    id: &str,
+    timestamp: &str,
+    signature: &str,
+    body: &[u8],
     secret: &str,
     tolerance: Duration,
-    headers: &HeaderMap,
-    body: &[u8],
 ) -> Result<(), Refusal> {
-    verify_at(secret, tolerance, headers, body, now())
+    verify_at(id, timestamp, signature, body, secret, tolerance, now())
 }
 
-/// Verifies a delivery against `now`, in unix seconds, instead of the clock.
+/// Verifies a delivery against `at`, in unix seconds, instead of the clock.
 ///
 /// It is for tests and for replaying a recorded request. Production code uses [`verify`].
 ///
@@ -96,19 +103,21 @@ pub fn verify(
 ///
 /// Returns the [`Refusal`] that says why the delivery is not genuine.
 pub fn verify_at(
+    id: &str,
+    timestamp: &str,
+    signature: &str,
+    body: &[u8],
     secret: &str,
     tolerance: Duration,
-    headers: &HeaderMap,
-    body: &[u8],
-    now: i64,
+    at: i64,
 ) -> Result<(), Refusal> {
     let key = key(secret)?;
-    let id = header(headers, ID_HEADER)?;
-    let timestamp = header(headers, TIMESTAMP_HEADER)?;
-    let signatures = header(headers, SIGNATURE_HEADER)?;
+    let id = header(id, ID_HEADER)?;
+    let timestamp = header(timestamp, TIMESTAMP_HEADER)?;
+    let signatures = header(signature, SIGNATURE_HEADER)?;
 
     let seconds: i64 = timestamp.parse().map_err(|_| Refusal::MalformedTimestamp)?;
-    if now.abs_diff(seconds) > tolerance.as_secs() {
+    if at.abs_diff(seconds) > tolerance.as_secs() {
         return Err(Refusal::TimestampOutOfTolerance);
     }
 
@@ -168,16 +177,13 @@ fn key(secret: &str) -> Result<Vec<u8>, Refusal> {
     let encoded = secret.trim();
     let encoded = encoded.strip_prefix(SECRET_PREFIX).unwrap_or(encoded);
     match STANDARD.decode(encoded) {
-        Ok(key) if !key.is_empty() => Ok(key),
+        Ok(key) if key.len() >= MIN_KEY_BYTES => Ok(key),
         _ => Err(Refusal::BadSecret),
     }
 }
 
-fn header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str, Refusal> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
+fn header<'a>(value: &'a str, name: &'static str) -> Result<&'a str, Refusal> {
+    Some(value.trim())
         .filter(|value| !value.is_empty())
         .ok_or(Refusal::MissingHeader(name))
 }

@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use common::{
     BOUNCED, COMPLAINED, DELIVERED, DROPPED, EXPIRED, PATH, SECRET, TEST, app, batch, deliver, now,
@@ -49,7 +49,8 @@ async fn dispatches_each_event_of_a_batch_once(app: Application) {
             event.drop.reason.as_deref() == Some("recipient_blocked")
         })
         .assert_dispatched_where::<EventReceived>(|event| {
-            event.event_type == "message.complained" && event.batch.id == "bat_1"
+            event.event_type.as_deref() == Some("message.complained")
+                && event.batch.id.as_deref() == Some("bat_1")
         });
 }
 
@@ -64,7 +65,7 @@ async fn an_unknown_type_is_acknowledged(app: Application) {
 
     events
         .assert_dispatched_where::<UnknownEventReceived>(|event| {
-            event.event_type == "message.deferred" && event.raw["data"]["x"] == 1
+            event.event_type.as_deref() == Some("message.deferred") && event.raw["data"]["x"] == 1
         })
         .assert_dispatched_times::<EventReceived>(1)
         .assert_not_dispatched::<MessageDelivered>();
@@ -339,4 +340,276 @@ async fn a_retry_after_a_failing_listener_redispatches_only_what_did_not_succeed
     deliver(&app, PATH, SECRET, &body).await.assert_status(200);
     assert_eq!(DELIVERED_RUNS.load(Ordering::SeqCst), 2);
     assert_eq!(BOUNCED_RUNS.load(Ordering::SeqCst), 2);
+}
+
+// A listener that fails with the status in `CODE`.
+static CODE: AtomicU16 = AtomicU16::new(500);
+static STATUS_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+async fn fail_with_status(_: Event<MessageDelivered>) -> laravel::Result<()> {
+    STATUS_RUNS.fetch_add(1, Ordering::SeqCst);
+    Err(laravel::Error::new(
+        CODE.load(Ordering::SeqCst),
+        std::io::Error::other("secret internal detail"),
+    ))
+}
+
+fn status_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .replace_env(laravel::config::Env::from_iter([(
+            "TENEO_WEBHOOK_SECRET",
+            SECRET,
+        )]))
+        .with_providers(|providers| {
+            providers.add(teneo_laravel::TeneoServiceProvider);
+        })
+        .with_events(|events, _| {
+            events.listen(fail_with_status);
+        })
+        .create()
+}
+
+#[laravel::test(app = status_app)]
+async fn every_listener_error_answers_500_whatever_status_it_carries(app: Application) {
+    for code in [200, 204, 302, 400, 401, 404, 410, 418, 500, 503] {
+        CODE.store(code, Ordering::SeqCst);
+        let before = STATUS_RUNS.load(Ordering::SeqCst);
+        let body = batch("bat_status", &[DELIVERED]);
+
+        let response = deliver(&app, PATH, SECRET, &body).await;
+        response.assert_status(500);
+        response
+            .assert_exact_json(json!({ "error": "Listener failed", "reason": "listener_failed" }));
+        assert!(!response.text().contains("secret internal detail"));
+
+        // The event that failed is not marked handled: the retry runs its listener again.
+        deliver(&app, PATH, SECRET, &body).await.assert_status(500);
+        assert_eq!(STATUS_RUNS.load(Ordering::SeqCst), before + 2, "{code}");
+    }
+}
+
+static TYPED_RUNS: AtomicUsize = AtomicUsize::new(0);
+static ANY_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+async fn typed_listener(_: Event<MessageDelivered>) {
+    TYPED_RUNS.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn generic_listener_fails_once(_: Event<EventReceived>) -> laravel::Result<()> {
+    if ANY_RUNS.fetch_add(1, Ordering::SeqCst) == 0 {
+        return Err(laravel::Error::msg("down"));
+    }
+    Ok(())
+}
+
+fn two_stage_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .replace_env(laravel::config::Env::from_iter([(
+            "TENEO_WEBHOOK_SECRET",
+            SECRET,
+        )]))
+        .with_providers(|providers| {
+            providers.add(teneo_laravel::TeneoServiceProvider);
+        })
+        .with_events(|events, _| {
+            events.listen(typed_listener);
+            events.listen(generic_listener_fails_once);
+        })
+        .create()
+}
+
+#[laravel::test(app = two_stage_app)]
+async fn the_typed_listener_runs_again_when_a_later_listener_of_the_same_event_fails(
+    app: Application,
+) {
+    let body = batch("bat_two", &[DELIVERED]);
+
+    deliver(&app, PATH, SECRET, &body).await.assert_status(500);
+    assert_eq!(TYPED_RUNS.load(Ordering::SeqCst), 1);
+
+    // Marked handled only when all its listeners succeeded: the typed one runs again.
+    deliver(&app, PATH, SECRET, &body).await.assert_status(200);
+    assert_eq!(TYPED_RUNS.load(Ordering::SeqCst), 2);
+
+    deliver(&app, PATH, SECRET, &body).await.assert_status(200);
+    assert_eq!(TYPED_RUNS.load(Ordering::SeqCst), 2);
+}
+
+#[laravel::test(app = webhook_app)]
+async fn a_batch_with_events_that_do_not_decode_answers_200(app: Application) {
+    let events = event::fake();
+    let broken = [
+        "[]".to_owned(),
+        DELIVERED
+            .replace("evt_01", "evt_a1")
+            .replace(r#""smtp_code":250"#, r#""smtp_code":"abc""#),
+        DELIVERED
+            .replace("evt_01", "evt_a2")
+            .replace(r#""smtp_code":250"#, r#""smtp_code":70000"#),
+        DELIVERED
+            .replace("evt_01", "evt_a3")
+            .replace(r#""to":"jane@gmail.com""#, r#""to":["a@b.test"]"#),
+        DELIVERED.replace("evt_01", "evt_a4").replace(
+            r#""timestamp":"2026-12-02T07:52:26Z""#,
+            r#""timestamp":1796198400"#,
+        ),
+        BOUNCED
+            .replace("evt_01", "evt_a5")
+            .replace(r#""suppress":true"#, r#""suppress":1"#),
+        r#"{"id":"evt_a6","type":"message.delivered","data":{"message":[]}}"#.to_owned(),
+        r#"{"id":"evt_a7","type":"webhook.test","data":{"endpoint_id":7}}"#.to_owned(),
+        DELIVERED
+            .replace("evt_01", "evt_a8")
+            .replace("250 2.0.0 OK", r"250 \ud83d broken"),
+    ];
+    let mut all: Vec<&str> = broken.iter().map(String::as_str).collect();
+    all.push(DELIVERED);
+    all.push(TEST);
+
+    deliver(&app, PATH, SECRET, &batch("bat_broken", &all))
+        .await
+        .assert_status(200)
+        .assert_exact_json(json!({ "status": "ok" }));
+
+    // The lone surrogate event still decodes typed, the others go the unknown way, and the good
+    // events after the broken ones are dispatched.
+    events
+        .assert_dispatched_times::<UnknownEventReceived>(8)
+        .assert_dispatched_times::<MessageDelivered>(2)
+        .assert_dispatched_times::<WebhookTest>(1)
+        .assert_dispatched_times::<EventReceived>(11)
+        .assert_dispatched_where::<UnknownEventReceived>(|event| {
+            event.id.is_none() && event.raw == json!([])
+        })
+        .assert_dispatched_where::<UnknownEventReceived>(|event| {
+            event.id.as_deref() == Some("evt_a1DELIVERED")
+                && event.event_type.as_deref() == Some("message.delivered")
+        });
+}
+
+#[laravel::test(app = webhook_app)]
+async fn a_body_with_an_odd_envelope_is_dispatched(app: Application) {
+    let events = event::fake();
+    let body = r#"{"id":5,"version":20261101,"account":null,"extra":[],"events":[{"id":"evt_env","type":"webhook.test","data":{}}]}"#;
+
+    deliver(&app, PATH, SECRET, body).await.assert_status(200);
+
+    events.assert_dispatched_where::<WebhookTest>(|event| {
+        event.batch.id.is_none() && event.batch.version.is_none()
+    });
+}
+
+#[laravel::test(app = webhook_app)]
+async fn an_empty_events_array_is_acknowledged(app: Application) {
+    let events = event::fake();
+
+    deliver(&app, PATH, SECRET, r#"{"id":"bat_e","events":[]}"#)
+        .await
+        .assert_status(200);
+
+    events.assert_nothing_dispatched();
+}
+
+#[laravel::test(app = webhook_app)]
+async fn events_without_an_id_are_never_deduplicated(app: Application) {
+    let events = event::fake();
+    let a = r#"{"id":"","type":"message.expired","data":{}}"#;
+    let b = r#"{"id":"","type":"message.complained","data":{}}"#;
+    let c = r#"{"type":"webhook.test","data":{}}"#;
+    let d = r#"{"id":7,"type":"webhook.test","data":{}}"#;
+    let body = batch("bat_noid", &[a, b, c, d]);
+
+    deliver(&app, PATH, SECRET, &body).await.assert_status(200);
+    deliver(&app, PATH, SECRET, &body).await.assert_status(200);
+
+    // None of them shares a cache key: every one runs, every time, through the unknown path.
+    events
+        .assert_dispatched_times::<UnknownEventReceived>(8)
+        .assert_dispatched_times::<EventReceived>(8)
+        .assert_not_dispatched::<MessageExpired>()
+        .assert_not_dispatched::<MessageComplained>()
+        .assert_not_dispatched::<WebhookTest>();
+}
+
+#[laravel::test(app = webhook_app)]
+async fn the_second_event_with_the_same_id_in_one_batch_is_skipped(app: Application) {
+    let events = event::fake();
+    let other = BOUNCED.replace("evt_01BOUNCED", "evt_01DELIVERED");
+
+    deliver(
+        &app,
+        PATH,
+        SECRET,
+        &batch("bat_dup", &[DELIVERED, &other, DELIVERED]),
+    )
+    .await
+    .assert_status(200);
+
+    events
+        .assert_dispatched_times::<MessageDelivered>(1)
+        .assert_not_dispatched::<MessageBounced>()
+        .assert_dispatched_times::<EventReceived>(1);
+}
+
+#[laravel::test]
+async fn a_secret_that_decodes_to_fewer_than_24_bytes_answers_500() {
+    // 16 bytes.
+    let short = "whsec_AAAAAAAAAAAAAAAAAAAAAA==";
+    let app = app(&[("TENEO_WEBHOOK_SECRET", short)]);
+
+    app.scope(async || {
+        let events = event::fake();
+        deliver(&app, PATH, SECRET, &batch("bat_short", &[TEST]))
+            .await
+            .assert_status(500);
+        events.assert_nothing_dispatched();
+    })
+    .await;
+}
+
+#[test]
+fn the_dedupe_lifetime_is_configurable() {
+    use std::time::Duration;
+    use teneo_laravel::{DEFAULT_DEDUPE_TTL, WebhookConfig};
+
+    let ttl = |vars: &[(&str, &str)]| {
+        WebhookConfig::from_env(&laravel::config::Env::from_iter(vars.iter().copied())).dedupe_ttl
+    };
+
+    assert_eq!(DEFAULT_DEDUPE_TTL.as_secs(), 518_400);
+    assert_eq!(ttl(&[]), Duration::from_hours(144));
+    assert_eq!(
+        ttl(&[("TENEO_WEBHOOK_DEDUPE_TTL", "3600")]),
+        Duration::from_secs(3600)
+    );
+    // Nonsense and zero fall back to the default.
+    for value in ["0", "abc", "-5", ""] {
+        assert_eq!(
+            ttl(&[("TENEO_WEBHOOK_DEDUPE_TTL", value)]),
+            DEFAULT_DEDUPE_TTL,
+            "{value}"
+        );
+    }
+}
+
+#[laravel::test]
+async fn a_short_lifetime_lets_a_retry_run_again() {
+    let app = app(&[
+        ("TENEO_WEBHOOK_SECRET", SECRET),
+        ("TENEO_WEBHOOK_DEDUPE_TTL", "1"),
+    ]);
+
+    app.scope(async || {
+        let events = event::fake();
+        let body = batch("bat_ttl", &[TEST]);
+
+        deliver(&app, PATH, SECRET, &body).await.assert_status(200);
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        deliver(&app, PATH, SECRET, &body).await.assert_status(200);
+
+        events.assert_dispatched_times::<WebhookTest>(2);
+    })
+    .await;
 }

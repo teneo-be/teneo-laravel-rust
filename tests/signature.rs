@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use laravel::axum::http::HeaderMap;
 use teneo_laravel::Refusal;
-use teneo_laravel::signature::{verify, verify_at};
+use teneo_laravel::signature;
 use teneo_laravel::testing::sign;
 
 const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
@@ -26,6 +26,40 @@ fn headers(id: &str, timestamp: &str, signature: &str) -> HeaderMap {
         }
     }
     map
+}
+
+/// The header value, or `""` when it is missing.
+fn value<'a>(map: &'a HeaderMap, name: &str) -> &'a str {
+    map.get(name).map_or("", |value| value.to_str().unwrap())
+}
+
+fn verify_at(
+    secret: &str,
+    tolerance: Duration,
+    map: &HeaderMap,
+    body: &[u8],
+    at: i64,
+) -> Result<(), Refusal> {
+    signature::verify_at(
+        value(map, "webhook-id"),
+        value(map, "webhook-timestamp"),
+        value(map, "webhook-signature"),
+        body,
+        secret,
+        tolerance,
+        at,
+    )
+}
+
+fn verify(secret: &str, tolerance: Duration, map: &HeaderMap, body: &[u8]) -> Result<(), Refusal> {
+    signature::verify(
+        value(map, "webhook-id"),
+        value(map, "webhook-timestamp"),
+        value(map, "webhook-signature"),
+        body,
+        secret,
+        tolerance,
+    )
 }
 
 fn good() -> HeaderMap {
@@ -195,4 +229,54 @@ fn every_reason_has_its_own_code() {
     codes.sort_unstable();
     codes.dedup();
     assert_eq!(codes.len(), all.len());
+}
+
+#[test]
+fn the_verifier_takes_plain_strings_not_the_framework_header_map() {
+    assert_eq!(
+        signature::verify_at(
+            ID,
+            &TIMESTAMP.to_string(),
+            SIGNATURE,
+            BODY.as_bytes(),
+            SECRET,
+            TOLERANCE,
+            TIMESTAMP
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        signature::verify_at("", "1", "v1,x", b"", SECRET, TOLERANCE, 1),
+        Err(Refusal::MissingHeader("webhook-id"))
+    );
+}
+
+#[test]
+fn a_secret_of_fewer_than_24_bytes_is_bad_but_exactly_24_works() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    // The vector secret is exactly 24 bytes, and verifies.
+    assert_eq!(
+        STANDARD.decode(&SECRET["whsec_".len()..]).unwrap().len(),
+        24
+    );
+    assert_eq!(
+        verify_at(SECRET, TOLERANCE, &good(), BODY.as_bytes(), TIMESTAMP),
+        Ok(())
+    );
+
+    for length in [1_usize, 16, 23] {
+        let secret = format!("whsec_{}", STANDARD.encode(vec![7_u8; length]));
+        assert_eq!(
+            verify_at(&secret, TOLERANCE, &good(), BODY.as_bytes(), TIMESTAMP),
+            Err(Refusal::BadSecret),
+            "{length} bytes"
+        );
+    }
+    let longer = format!("whsec_{}", STANDARD.encode([7_u8; 32]));
+    assert_eq!(
+        verify_at(&longer, TOLERANCE, &good(), BODY.as_bytes(), TIMESTAMP),
+        Err(Refusal::SignatureMismatch)
+    );
 }
