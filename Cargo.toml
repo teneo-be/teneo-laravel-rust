@@ -1,0 +1,38 @@
+[package]
+name = "teneo-laravel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Teneo for Laravel Rust: send email through the Teneo SMTP relay and receive verified delivery events."
+homepage = "https://www.teneo.be/"
+repository = "https://github.com/teneo-be/teneo-laravel-rust"
+documentation = "https://docs.rs/teneo-laravel"
+readme = "README.md"
+keywords = ["laravel", "teneo", "email", "smtp", "webhooks"]
+categories = ["email", "web-programming"]
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE.md"]
+
+[lib]
+name = "teneo_laravel"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.13"
+laravel = { package = "laravel-rust", version = "0.1.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+smtp-for-laravel = "0.1.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
