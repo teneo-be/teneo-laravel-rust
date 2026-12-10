@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- Requires Laravel Rust 0.3 (`laravel-rust` 0.3) and `smtp-for-laravel` 0.2. Applications on Laravel Rust 0.1 stay on teneo-laravel 0.1.0.
+
 ## 0.1.0
 
 - First release: the Teneo provider package for Laravel Rust.

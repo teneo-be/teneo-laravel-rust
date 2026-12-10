@@ -71,8 +71,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Update laravel-rust and smtp-for-laravel
-        run: cargo update -p laravel-rust -p laravel-rust-queue -p smtp-for-laravel
+      - name: Move to the newest laravel-rust and smtp-for-laravel releases, even across a breaking version
+        run: |
+          v=$(curl -sf -A "teneo-laravel-ci" https://crates.io/api/v1/crates/laravel-rust | jq -r .crate.max_stable_version)
+          s=$(curl -sf -A "teneo-laravel-ci" https://crates.io/api/v1/crates/smtp-for-laravel | jq -r .crate.max_stable_version)
+          echo "laravel-rust -> $v, smtp-for-laravel -> $s"
+          sed -i -E "s/(package = \"laravel-rust\", version = \")[^\"]+/\\1=$v/; s/^smtp-for-laravel = \"[^\"]+\"/smtp-for-laravel = \"=$s\"/" Cargo.toml
+          grep -E 'laravel-rust|^smtp-for-laravel' Cargo.toml
+          cargo update
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
