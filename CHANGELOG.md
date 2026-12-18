@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- Requires Laravel Rust 0.4 (`laravel-rust` 0.4) and `smtp-for-laravel` 0.3. Applications on Laravel Rust 0.3 stay on teneo-laravel 0.2.0.
+
 ## 0.2.0
 
 - Requires Laravel Rust 0.3 (`laravel-rust` 0.3) and `smtp-for-laravel` 0.2. Applications on Laravel Rust 0.1 stay on teneo-laravel 0.1.0.
